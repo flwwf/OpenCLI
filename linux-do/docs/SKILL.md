@@ -1,18 +1,20 @@
 # Read linux.do with the ldo CLI
 
+> This CLI is the `linux-do` member of the OpenCLI collection (local repo `~/workspace/opencli/`, GitHub `flwwf/OpenCLI`). Each member CLI lives in its own top-level directory of that repo; this one is `~/workspace/opencli/linux-do/`.
+
 ## Run the CLI
 
-- Run the CLI at `~/workspace/linux-do-cli/ldo.py` with `python3` when the user wants linux.do content read from this machine or another server. It is a single file with no third party dependencies.
+- Run the CLI at `~/workspace/opencli/linux-do/ldo.py` with `python3` when the user wants linux.do content read from this machine or another server. It is a single file with no third party dependencies.
 
-- List the newest topics with `python3 ~/workspace/linux-do-cli/ldo.py latest --limit 30`. Add `--page 1` for the next page.
+- List the newest topics with `python3 ~/workspace/opencli/linux-do/ldo.py latest --limit 30`. Add `--page 1` for the next page.
 
-- Read one topic and its first posts with `python3 ~/workspace/linux-do-cli/ldo.py topic <topic_id> --posts 20`. The JSON output reports how many posts the full thread holds, so say when only the first page came back.
+- Read one topic and its first posts with `python3 ~/workspace/opencli/linux-do/ldo.py topic <topic_id> --posts 20`. The JSON output reports how many posts the full thread holds, so say when only the first page came back.
 
-- Search posts with `python3 ~/workspace/linux-do-cli/ldo.py search "<keywords>"` and list the forum structure with `python3 ~/workspace/linux-do-cli/ldo.py categories`.
+- Search posts with `python3 ~/workspace/opencli/linux-do/ldo.py search "<keywords>"` and list the forum structure with `python3 ~/workspace/opencli/linux-do/ldo.py categories`.
 
 - Consume the default JSON output in scripts. Add `--human` for a person reading in the terminal and `--raw` when the caller needs the untouched Discourse response.
 
-- Read `~/workspace/linux-do-cli/README.md` and `~/workspace/linux-do-cli/research/fluxdo-notes.md` before changing the CLI. The notes record how the fluxdo client talks to linux.do and why the CLI is shaped the way it is.
+- Read `~/workspace/opencli/linux-do/README.md` and `~/workspace/opencli/linux-do/docs/fluxdo-notes.md` before changing the CLI. The notes record how the fluxdo client talks to linux.do and why the CLI is shaped the way it is.
 
 ## Authenticate with a cookie only when needed
 
@@ -22,7 +24,7 @@
 
 - Keep the cookie file at permission 600 and outside any git repository. Never write a cookie value into code, a skill, a report or chat output.
 
-- Verify a new cookie with `python3 ~/workspace/linux-do-cli/ldo.py whoami` before relying on it. It prints the logged in username and trust level, or fails with exit code 5 when the cookie is dead.
+- Verify a new cookie with `python3 ~/workspace/opencli/linux-do/ldo.py whoami` before relying on it. It prints the logged in username and trust level, or fails with exit code 5 when the cookie is dead.
 
 - Never ask the user for their linux.do password. Login on linux.do needs a web page and a captcha, so the cookie always comes from the user's own browser export.
 
