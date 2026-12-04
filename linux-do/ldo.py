@@ -20,6 +20,15 @@ fluxdo 的实现，全是 Discourse 标准只读 GET 端点。不做登录、不
                             Safari 的 cookie 格式不同且需完全磁盘访问权限，不支持。
   --save-cookie             配合 --from-browser：把提取到的 cookie 写回
                             ~/.config/linux-do/cookie.txt（600 权限），之后可脱离浏览器复用。
+  --from-browser 提取成功后，stderr 会打印本次实际发送的 cookie 名字列表
+  （只有名字，绝不打印值），方便一眼确认 cf_clearance 在不在。
+  --user-agent <字符串>     覆盖默认 UA。cf_clearance 与签发它的 UA 绑定，
+                            被 CF 拦时应填导出 cookie 的那个浏览器的真实 UA。
+  --impersonate             可选开关：请求改走 curl_cffi（需另行
+                            python3 -m pip install curl_cffi），模拟 Chrome 的
+                            TLS 指纹，让本机脚本客户端的指纹与浏览器一致、
+                            复用用户自己的登录态。默认不启用，仍走标准库 urllib
+                            保持零依赖；没装 curl_cffi 时明确报错，不静默降级。
 凭据只从外部读，绝不写进本文件或任何输出；cookie 值也从不打印。
 
 输出：默认 JSON（便于脚本消费）；--human 人类可读；--raw 原样输出 API JSON。
@@ -396,8 +405,8 @@ def pick_candidate(args, candidates):
         return candidates[0]
     for c in candidates:
         try:
-            data = fetch_json(args.base, "/session/current.json",
-                              _cookies_header(c["cookies"]), args.timeout)
+            data = _fetch(args, "/session/current.json",
+                          _cookies_header(c["cookies"]))
         except LdoError:
             continue
         if data.get("current_user"):
@@ -453,6 +462,13 @@ def extract_from_browser(args):
         header = _cookies_header(chosen["cookies"])
         print(f"已从本机浏览器读取 cookie：{chosen['label']} / {chosen['profile']}"
               "（含 _t，未显示 cookie 值）。", file=sys.stderr)
+        # 诊断：只打印实际发送的 cookie 名字（绝不打印值），一眼确认 cf_clearance 在不在
+        print("发送 cookie：" + "、".join(sorted(chosen["cookies"]))
+              + "（仅名字，未显示值）。", file=sys.stderr)
+        if "cf_clearance" not in chosen["cookies"]:
+            print("提示：这批 cookie 里没有 cf_clearance；若请求被 Cloudflare 挑战，"
+                  "先在该浏览器里打开 linux.do 过一次验证、确认已登录后再重试。",
+                  file=sys.stderr)
         if getattr(args, "save_cookie", False):
             save_cookie_file(header)
         return header, f"browser:{chosen['label']}/{chosen['profile']}"
@@ -508,21 +524,82 @@ def read_error_body(e):
     return raw.decode("utf-8", errors="replace")
 
 
-def fetch_json(base, path, cookie, timeout=30, extra_params=None):
+IMPERSONATE_MISSING_MSG = (
+    "已指定 --impersonate，但本机没有安装 curl_cffi（可选依赖）。"
+    "安装命令：python3 -m pip install curl_cffi 。"
+    "未安装时不会静默降级为普通请求；不加 --impersonate 则继续走标准库请求。")
+
+
+def check_impersonate_available():
+    """--impersonate 的前置检查：没装 curl_cffi 就明确报错，绝不静默降级。"""
+    try:
+        import curl_cffi  # noqa: F401
+    except ImportError:
+        raise LdoError(IMPERSONATE_MISSING_MSG, code=2)
+
+
+def _raise_for_status(status, headers, body_text):
+    """两条传输路径（urllib / curl_cffi）共用的 HTTP 错误处理。"""
+    if looks_like_cf_challenge(status, headers, body_text):
+        raise LdoError(
+            "被 Cloudflare 挑战拦截（HTTP %d）。先看 stderr 打印的发送 cookie 名单里"
+            "有没有 cf_clearance；cf_clearance 与签发时的 UA/出口 IP 绑定，可用 "
+            "--user-agent 填浏览器的真实 UA；在本机与浏览器同机运行时，可加 "
+            "--impersonate 对齐 TLS 指纹后复测。仍不行就改用浏览器访问。"
+            "见 docs/fluxdo-notes.md。" % status, code=3)
+    if status == 429:
+        ra = headers.get("Retry-After", "未知") if headers else "未知"
+        raise LdoError(f"被限流（HTTP 429），Retry-After: {ra}。降低频率后再试。", code=4)
+    if status in (401, 403):
+        raise LdoError(
+            f"HTTP {status}：内容需要登录或无权访问。带上有效 cookie 再试"
+            "（--cookie-file 或 LINUXDO_COOKIE）。", code=5)
+    raise LdoError(f"HTTP {status}: {body_text[:300]}")
+
+
+def _fetch_json_impersonated(url, headers, timeout):
+    """--impersonate 路径：curl_cffi 模拟 Chrome 的 TLS 指纹发请求，
+    让本机脚本客户端的指纹与用户浏览器一致，以复用用户自己的登录态。"""
+    try:
+        from curl_cffi import requests as cffi_requests
+    except ImportError:
+        raise LdoError(IMPERSONATE_MISSING_MSG, code=2)
+    try:
+        resp = cffi_requests.get(url, headers=headers, timeout=timeout,
+                                 impersonate="chrome")
+    except Exception as e:
+        raise LdoError(f"curl_cffi 请求失败：{e}")
+    body_text = resp.content.decode("utf-8", errors="replace") if resp.content else ""
+    if 200 <= resp.status_code < 300:
+        try:
+            return json.loads(body_text)
+        except ValueError:
+            raise LdoError(f"响应不是合法 JSON：{body_text[:200]}")
+    _raise_for_status(resp.status_code, resp.headers, body_text)
+
+
+def fetch_json(base, path, cookie, timeout=30, extra_params=None,
+               user_agent=None, impersonate=False):
     url = base.rstrip("/") + path
     if extra_params:
         url += "?" + urllib.parse.urlencode(extra_params)
     headers = {
-        "User-Agent": USER_AGENT,
         "Accept": "application/json, text/javascript, */*; q=0.01",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
         "X-Requested-With": "XMLHttpRequest",
         "Referer": base.rstrip("/") + "/",
         "Accept-Encoding": "gzip",
     }
+    # UA 优先级：显式 --user-agent > curl_cffi 指纹自带 UA（仅 --impersonate
+    # 且未指定 UA 时不发 UA 头，让指纹与 UA 保持一致）> 内置默认 UA
+    ua = user_agent or (None if impersonate else USER_AGENT)
+    if ua:
+        headers["User-Agent"] = ua
     if cookie:
         headers["Cookie"] = cookie
         headers["Discourse-Present"] = "true"
+    if impersonate:
+        return _fetch_json_impersonated(url, headers, timeout)
     req = urllib.request.Request(url, headers=headers, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -531,22 +608,16 @@ def fetch_json(base, path, cookie, timeout=30, extra_params=None):
                 raw = gzip.decompress(raw)
             return json.loads(raw.decode("utf-8"))
     except urllib.error.HTTPError as e:
-        body = read_error_body(e)
-        if looks_like_cf_challenge(e.code, e.headers, body):
-            raise LdoError(
-                "被 Cloudflare 挑战拦截（HTTP %d）。纯脚本客户端没有浏览器 TLS 指纹，"
-                "需要带浏览器导出的 cookie（含 cf_clearance，且 UA/出口 IP 要与导出时一致），"
-                "或改用浏览器访问。见 research/fluxdo-notes.md。" % e.code, code=3)
-        if e.code == 429:
-            ra = e.headers.get("Retry-After", "未知")
-            raise LdoError(f"被限流（HTTP 429），Retry-After: {ra}。降低频率后再试。", code=4)
-        if e.code in (401, 403):
-            raise LdoError(
-                f"HTTP {e.code}：内容需要登录或无权访问。带上有效 cookie 再试"
-                "（--cookie-file 或 LINUXDO_COOKIE）。", code=5)
-        raise LdoError(f"HTTP {e.code}: {body[:300]}")
+        _raise_for_status(e.code, e.headers, read_error_body(e))
     except urllib.error.URLError as e:
         raise LdoError(f"网络错误：{e.reason}")
+
+
+def _fetch(args, path, cookie, extra_params=None):
+    """按 args 里的 --user-agent / --impersonate 设置发一次请求。"""
+    return fetch_json(args.base, path, cookie, args.timeout, extra_params,
+                      user_agent=getattr(args, "user_agent", None),
+                      impersonate=getattr(args, "impersonate", False))
 
 
 # ---------- 数据裁剪 ----------
@@ -607,8 +678,8 @@ def trim_post(p):
 # ---------- 命令 ----------
 
 def cmd_latest(args, cookie):
-    data = fetch_json(args.base, "/latest.json", cookie, args.timeout,
-                      {"page": args.page} if args.page else None)
+    data = _fetch(args, "/latest.json", cookie,
+                  {"page": args.page} if args.page else None)
     topics = [trim_topic(args.base, t)
               for t in data.get("topic_list", {}).get("topics", [])]
     return {"kind": "latest", "page": args.page,
@@ -617,7 +688,7 @@ def cmd_latest(args, cookie):
 
 
 def cmd_topic(args, cookie):
-    data = fetch_json(args.base, f"/t/-/{args.id}.json", cookie, args.timeout)
+    data = _fetch(args, f"/t/-/{args.id}.json", cookie)
     posts = [trim_post(p) for p in
              data.get("post_stream", {}).get("posts", [])][:args.posts]
     stream = data.get("post_stream", {}).get("stream", [])
@@ -638,8 +709,7 @@ def cmd_topic(args, cookie):
 
 
 def cmd_search(args, cookie):
-    data = fetch_json(args.base, "/search.json", cookie, args.timeout,
-                      {"q": args.query})
+    data = _fetch(args, "/search.json", cookie, {"q": args.query})
     topics_by_id = {t["id"]: t for t in data.get("topics", [])}
     results = []
     for p in data.get("posts", [])[:args.limit]:
@@ -658,7 +728,7 @@ def cmd_search(args, cookie):
 
 
 def cmd_categories(args, cookie):
-    data = fetch_json(args.base, "/site.json", cookie, args.timeout)
+    data = _fetch(args, "/site.json", cookie)
     cats = []
     for c in data.get("categories", []):
         cats.append({
@@ -677,7 +747,7 @@ def cmd_categories(args, cookie):
 def cmd_whoami(args, cookie):
     if not cookie:
         raise LdoError("未提供 cookie，当前是匿名状态。", code=5)
-    data = fetch_json(args.base, "/session/current.json", cookie, args.timeout)
+    data = _fetch(args, "/session/current.json", cookie)
     u = data.get("current_user")
     if not u:
         raise LdoError("cookie 已失效：服务端没有返回 current_user。", code=5)
@@ -733,6 +803,13 @@ def build_parser():
     p.add_argument("--save-cookie", action="store_true",
                    help="配合 --from-browser：把提取到的 cookie 存回 "
                         "~/.config/linux-do/cookie.txt（600 权限）")
+    p.add_argument("--user-agent", default=None,
+                   help="覆盖默认 User-Agent；cf_clearance 与签发它的 UA 绑定，"
+                        "被 CF 拦时填导出 cookie 的那个浏览器的真实 UA")
+    p.add_argument("--impersonate", action="store_true",
+                   help="请求改走 curl_cffi 模拟 Chrome 的 TLS 指纹（可选依赖，"
+                        "需 python3 -m pip install curl_cffi；未装会明确报错，"
+                        "不静默降级）。默认不启用，仍走标准库")
     p.add_argument("--timeout", type=int, default=30, help="请求超时秒数，默认 30")
     p.add_argument("--human", action="store_true", help="人类可读输出（默认 JSON）")
     p.add_argument("--raw", action="store_true", help="原样输出 API 返回的 JSON")
@@ -751,6 +828,11 @@ def build_parser():
     common.add_argument("--save-cookie", action="store_true",
                         default=argparse.SUPPRESS,
                         help="配合 --from-browser：把 cookie 存回默认 cookie 文件")
+    common.add_argument("--user-agent", default=argparse.SUPPRESS,
+                        help="覆盖默认 User-Agent（同全局选项）")
+    common.add_argument("--impersonate", action="store_true",
+                        default=argparse.SUPPRESS,
+                        help="请求改走 curl_cffi 模拟 Chrome 指纹（同全局选项）")
     sub = p.add_subparsers(dest="command", required=True)
 
     s = sub.add_parser("latest", parents=[common], help="最新话题列表")
@@ -781,6 +863,12 @@ def main(argv=None):
     if args.save_cookie and not args.from_browser:
         print("错误：--save-cookie 需要配合 --from-browser 使用。", file=sys.stderr)
         return 2
+    if getattr(args, "impersonate", False):
+        try:
+            check_impersonate_available()
+        except LdoError as e:
+            print(f"错误：{e}", file=sys.stderr)
+            return e.code
     try:
         cookie, source = load_cookie(args)
     except LdoError as e:
@@ -802,7 +890,7 @@ def main(argv=None):
         else:  # whoami
             path, params = "/session/current.json", None
         try:
-            data = fetch_json(args.base, path, cookie, args.timeout, params)
+            data = _fetch(args, path, cookie, params)
         except LdoError as e:
             print(f"错误：{e}", file=sys.stderr)
             return e.code

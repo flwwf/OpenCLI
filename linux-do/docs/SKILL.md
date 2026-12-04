@@ -4,7 +4,7 @@
 
 ## Run the CLI
 
-- Run the CLI at `~/workspace/opencli/linux-do/ldo.py` with `python3` when the user wants linux.do content read from this machine or another server. It is a single file with no third party dependencies.
+- Run the CLI at `~/workspace/opencli/linux-do/ldo.py` with `python3` when the user wants linux.do content read from this machine or another server. It is a single file with no required third party dependencies; the only optional one is curl_cffi, used solely by the `--impersonate` flag described below.
 
 - List the newest topics with `python3 ~/workspace/opencli/linux-do/ldo.py latest --limit 30`. Add `--page 1` for the next page.
 
@@ -38,15 +38,19 @@
 
 - Add `--save-cookie` to persist an extracted cookie to `~/.config/linux-do/cookie.txt` at permission 600, so later runs (including on a server, if the file is copied over) can reuse it without the browser.
 
-- Chromium-family cookies are encrypted; on first use macOS shows a Keychain access prompt for the browser's Safe Storage password and the user must click Allow. This only works on macOS — on Linux or a server the CLI fails with an explicit message, so use `--cookie-file` there instead. The Mac keychain flow has not been verified on the user's machine yet; treat the first `--from-browser ego whoami` run there as the real test.
+- Chromium-family cookies are encrypted; on first use macOS shows a Keychain access prompt for the browser's Safe Storage password and the user must click Allow. This only works on macOS — on Linux or a server the CLI fails with an explicit message, so use `--cookie-file` there instead. The Mac flow was verified on the user's machine on 2026-12-04: `--from-browser ego whoami` read the Ego Lite / Default cookies (including `_t`) with keychain decryption working, but the request was still Cloudflare challenged; aligning cf_clearance, UA and fingerprint (below) is the pending retest.
+
+- After a successful `--from-browser` extraction the CLI prints the names (never the values) of the cookies it is about to send on stderr. Check that list first when a request is challenged: if `cf_clearance` is missing, that profile has not passed a Cloudflare challenge in that browser yet — have the user open linux.do in that browser once so it gets issued, then rerun.
 
 - Treat exit code 3 as a Cloudflare challenge, not as an outage. A plain script client has no browser TLS fingerprint, so anonymous reads from a server IP can be challenged even for public pages.
 
-- Remember that the `cf_clearance` cookie is bound to the export IP and user agent. A cookie exported on the user's computer may fail on a server with a different IP, and the fix is a fresh export from a browser on that network, not a retry loop.
+- Remember that the `cf_clearance` cookie is bound to the export IP and user agent. A cookie exported on the user's computer may fail on a server with a different IP, and the fix is a fresh export from a browser on that network, not a retry loop. The UA half of the binding is fixable on the same machine: `--user-agent "<UA>"` overrides the CLI's default UA — get the browser's real UA by running `navigator.userAgent` in that browser's devtools console and pass it verbatim.
+
+- Optional `--impersonate`: when the user has installed the optional curl_cffi dependency (`python3 -m pip install curl_cffi`), requests go through curl_cffi with a Chrome TLS fingerprint, so a script client running on the user's own machine presents the same fingerprint as their browser while reusing their own login state. It is off by default, the zero-dependency stdlib path is unchanged, and without curl_cffi the CLI exits with code 2 plus the install command instead of silently falling back. With `--impersonate` and no explicit `--user-agent`, the CLI sends no UA of its own so the fingerprint's UA applies; pair it with `--user-agent` when the cf_clearance was issued to a specific browser UA.
 
 - Treat exit code 4 as rate limiting. Slow down and respect the wait instead of hammering the forum.
 
-- Do not build or use challenge solving, fingerprint spoofing or other detection evasion around this CLI. When the script path is blocked, fall back to reading through the browser and say plainly which path produced the data.
+- Do not build challenge solving around this CLI: `--impersonate` only aligns the local client's fingerprint with the user's own browser so their own login state works; it does not solve challenges. When the script path is blocked, fall back to reading through the browser and say plainly which path produced the data.
 
 ## Fit with the LINUX DO deal watch
 

@@ -14,7 +14,7 @@ python3 ~/workspace/opencli/linux-do/ldo.py whoami          # 验证 cookie 对�
 ```
 
 - 默认输出裁剪后的 JSON（便于脚本消费）；`--human` 人类可读；`--raw` 原样输出 API JSON。
-- 全局开关 `--base`、`--cookie-file`、`--timeout` 放在子命令前；`--human`/`--raw` 前后均可。
+- 全局开关 `--base`、`--cookie-file`、`--timeout` 放在子命令前；`--human`/`--raw`/`--user-agent`/`--impersonate` 前后均可。
 - 退出码：0 成功；3 被 Cloudflare 挑战；4 限流；5 需要登录/cookie 失效；1 其他错误。
 
 ## 鉴权（可选）
@@ -57,6 +57,38 @@ python3 ldo.py --from-browser firefox --save-cookie latest
   钥匙串服务名是小写的 `ego safe storage`（account `ego`）。这些已写死为主路径，
   另有大小写变体兜底；万一都对不上，报错会列出试过的全部路径和服务名，
   对照你机器上的实际目录回报即可补进配置表。
+- 提取成功后，stderr 会打印**本次实际发送的 cookie 名字列表**（只有名字，绝不
+  打印值），例如「发送 cookie：_forum_session、_t、cf_clearance」，一眼就能确认
+  `cf_clearance` 到底在不在；不在时还会多打一行提示。
+
+## 还是被 CF 403 时：对齐三项（cf_clearance / UA / 指纹）
+
+2026-12-04 用户 Mac 实测：`--from-browser ego` 读 cookie 成功，但请求仍被
+Cloudflare 403 挑战。脚本客户端要复用浏览器登录态，需要三项与签发环境一致：
+
+1. **cf_clearance 在不在**：先看 stderr 的发送名单。`cf_clearance` 是浏览器过
+   Cloudflare 挑战后才签发的；名单里没有它，多半是这个 profile 还没在该浏览器
+   里过过挑战——先在该浏览器打开 linux.do、过一次验证（能正常看到页面）再重试。
+2. **UA 一致**：`cf_clearance` 与签发它的 **User-Agent 绑定**，CLI 默认 UA 是
+   Chrome 131/Linux，和你 Mac 上浏览器的真实 UA 对不上时照样被拦。用
+   `--user-agent "<真实 UA>"` 覆盖。查真实 UA 的方法：在那个浏览器里打开任意
+   页面，按 F12 打开开发者工具，在 Console 里输入 `navigator.userAgent` 回车，
+   把输出的整串字符串复制下来填进去。
+3. **TLS 指纹一致（可选）**：纯标准库请求的 TLS 指纹和浏览器不同，CF 可能仅凭
+   这一点就发挑战。装了可选依赖 curl_cffi 后可加 `--impersonate`，请求改走
+   curl_cffi 模拟 Chrome 的 TLS 指纹，让本机脚本客户端的指纹与浏览器一致、
+   复用你自己的登录态：
+
+   ```bash
+   python3 -m pip install curl_cffi        # 一次性，可选依赖
+   python3 ldo.py --from-browser ego --impersonate whoami
+   ```
+
+   `--impersonate` 默认不启用，不加时仍走标准库 urllib、保持零依赖；没装
+   curl_cffi 时会明确报错并给出上面的安装命令，**不会静默降级**。注意
+   `--impersonate` 且未指定 `--user-agent` 时，CLI 不发自己的 UA 头，用
+   curl_cffi 指纹自带的 UA；若 cf_clearance 是在你浏览器里签发的，建议同时用
+   `--user-agent` 填那个浏览器的真实 UA，两边对齐。
 
 ## 实测记录（2026-12-04，本机 Muse VM）
 
@@ -73,9 +105,15 @@ python3 ldo.py --from-browser firefox --save-cookie latest
   假 Firefox profile（无 `_t` 的 profile 被跳过、多 `_t` 时 whoami 探测选对、
   `--save-cookie` 落盘 600 且之后可脱离浏览器复用）、假 Chromium/Ego profile
   （profile 扫描与选择）、Chromium v10 解密与造密文做往返（含新版 Chrome 的
-  32 字节域名哈希前缀处理）全部通过。**Mac 上的真实钥匙串环节没法在开发环境测，
-  待用户在自己 Mac 上验证**：预期 `python3 ldo.py --from-browser ego whoami`
-  首次会弹钥匙串授权，允许后应能读出登录用户名。
+  32 字节域名哈希前缀处理）全部通过。
+- **用户 Mac 真实环境实测（2026-12-04）**：`python3 ldo.py --from-browser ego whoami`
+  **cookie 读取成功**——Ego Lite / Default，含 `_t`，钥匙串解密通过，Mac 钥匙串
+  环节就此验证完毕；但请求**仍被 Cloudflare 403 挑战拦截**。当时版本不打印发送
+  的 cookie 名单，无从判断 `cf_clearance` 是否在内。本轮针对性改进（已在 Linux
+  上用假服务器 + 假 profile 回归测试）：stderr 打印实际发送的 cookie 名字列表
+  （含 cf_clearance 缺失提示）、新增 `--user-agent`、新增可选 `--impersonate`
+  （未装 curl_cffi 时退出码 2 明确报错且不发请求）。**待 cf_clearance / UA /
+  指纹三项对齐后，在用户 Mac 上复测。**
 
 ## 与既有工作的关系
 
