@@ -10,7 +10,17 @@ fluxdo 的实现，全是 Discourse 标准只读 GET 端点。不做登录、不
   环境变量 LINUXDO_COOKIE_FILE   同上，文件路径
   环境变量 LINUXDO_COOKIE        整段 Cookie 头字符串
   默认自动尝试 ~/.config/linux-do/cookie.txt（存在才用）
-凭据只从外部读，绝不写进本文件或任何输出。
+  --from-browser BROWSER    直接从本机浏览器提取 cookie（面向用户在自己 Mac 上跑）：
+                            ego / chrome / edge / brave / chromium / arc / firefox / auto。
+                            只读指定的那一个浏览器，绝不跨浏览器合并；同一浏览器内
+                            扫描全部 profile，选真正含 _t 的那个；多个 profile 都有 _t
+                            时优先选能通过 whoami 验证的。auto 按
+                            ego→chrome→edge→brave→chromium→arc→firefox 取第一个找到 _t 的
+                            （ego 是用户的多开主力浏览器 Ego Lite，排第一）。
+                            Safari 的 cookie 格式不同且需完全磁盘访问权限，不支持。
+  --save-cookie             配合 --from-browser：把提取到的 cookie 写回
+                            ~/.config/linux-do/cookie.txt（600 权限），之后可脱离浏览器复用。
+凭据只从外部读，绝不写进本文件或任何输出；cookie 值也从不打印。
 
 输出：默认 JSON（便于脚本消费）；--human 人类可读；--raw 原样输出 API JSON。
 退出码：0 成功；1 一般错误；2 参数错误；3 被 Cloudflare 挑战；4 限流 429；5 需要登录（401/403 且非 CF）。
@@ -18,11 +28,16 @@ fluxdo 的实现，全是 Discourse 标准只读 GET 端点。不做登录、不
 
 import argparse
 import gzip
+import hashlib
 import html
 import json
 import os
 import re
+import shutil
+import sqlite3
+import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -69,6 +84,8 @@ def parse_cookie_text(text):
 
 
 def load_cookie(args):
+    if getattr(args, "from_browser", None):
+        return extract_from_browser(args)
     path = args.cookie_file or os.environ.get("LINUXDO_COOKIE_FILE")
     if path:
         with open(path, "r", encoding="utf-8") as f:
@@ -80,6 +97,377 @@ def load_cookie(args):
         with open(DEFAULT_COOKIE_FILE, "r", encoding="utf-8") as f:
             return parse_cookie_text(f.read()), f"file:{DEFAULT_COOKIE_FILE}"
     return "", "none"
+
+
+# ---------- 从本机浏览器提取 cookie（面向用户在自己 Mac 上跑） ----------
+#
+# 原则：只读用户指定的那一个浏览器，绝不跨浏览器合并 cookie；同一浏览器内
+# 扫描全部 profile（Chromium 系的 Default / Profile *、Firefox 的各 profile），
+# 选真正含 _t 的那个 profile，而不是盲目读 Default。多个 profile 都有 _t 时，
+# 逐个拿 /session/current.json 做 whoami 探测，优先用能通过的。全程不打印
+# cookie 值，只在 stderr 注明实际用了哪个浏览器 + 哪个 profile。
+
+# Chromium 系配置表（数据驱动）：目录名和钥匙串服务名都给候选列表，逐个探测，
+# 哪个存在用哪个。Ego Lite 是用户的多开主力浏览器，其主目录 / 主服务名已查实
+# 写死在候选第一位，其余大小写与命名变体只作兜底；全部落空时报错会列出试过的
+# 每一个路径和服务名，方便用户对照自己机器上的实际目录回报。
+CHROMIUM_BROWSERS = {
+    "ego": {
+        "label": "Ego Lite",
+        # 已查实（ego-browser-ops 手册 + SweetCookieKit 文档互证）：数据在厂商
+        # 目录 Citro Labs 下，主目录是「Citro Labs/ego lite」；其余是兜底候选。
+        "mac_dirs": ["Citro Labs/ego lite", "Ego Lite", "Ego", "ego-lite",
+                     "EgoLite", "Ego Browser"],
+        # 已查实：钥匙串 service 是小写的「ego safe storage」、account 是「ego」；
+        # 其余大小写变体是兜底。
+        "services": ["ego safe storage", "ego Safe Storage", "Ego Safe Storage",
+                     "Ego Lite Safe Storage", "EgoLite Safe Storage"],
+        "accounts": ["ego"],
+        "linux_dirs": ["Ego Lite", "ego-lite", "EgoLite", "Ego"],
+        # profile 不是 Chrome 的 Default/Profile N 命名：数据目录下每个
+        # <profileId>/ 子目录就是一个 profile，Cookies 直接在其根下。
+        "profile_mode": "any",
+    },
+    "chrome": {
+        "label": "Google Chrome",
+        "mac_dirs": ["Google/Chrome"],
+        "services": ["Chrome Safe Storage"],
+        "linux_dirs": ["google-chrome"],
+    },
+    "edge": {
+        "label": "Microsoft Edge",
+        "mac_dirs": ["Microsoft Edge"],
+        "services": ["Microsoft Edge Safe Storage"],
+        "linux_dirs": ["microsoft-edge"],
+    },
+    "brave": {
+        "label": "Brave",
+        "mac_dirs": ["BraveSoftware/Brave-Browser"],
+        "services": ["Brave Safe Storage"],
+        "linux_dirs": ["BraveSoftware/Brave-Browser"],
+    },
+    "chromium": {
+        "label": "Chromium",
+        "mac_dirs": ["Chromium"],
+        "services": ["Chromium Safe Storage"],
+        "linux_dirs": ["chromium"],
+    },
+    "arc": {
+        "label": "Arc",
+        "mac_dirs": ["Arc/User Data"],
+        "services": ["Arc Safe Storage"],
+        "linux_dirs": [],
+    },
+}
+BROWSER_AUTO_ORDER = ["ego", "chrome", "edge", "brave", "chromium", "arc", "firefox"]
+BROWSER_LABELS = {k: v["label"] for k, v in CHROMIUM_BROWSERS.items()}
+BROWSER_LABELS["firefox"] = "Firefox"
+
+
+def _host_matches(host_key, domain):
+    h = (host_key or "").lstrip(".")
+    return h == domain or h.endswith("." + domain)
+
+
+def _copy_sqlite(path):
+    """浏览器运行中时 DB 可能被锁：先复制到临时文件再读（连 -wal/-shm 一起）。"""
+    fd, tmp = tempfile.mkstemp(suffix=".sqlite")
+    os.close(fd)
+    shutil.copyfile(path, tmp)
+    for suffix in ("-wal", "-shm"):
+        if os.path.exists(path + suffix):
+            shutil.copyfile(path + suffix, tmp + suffix)
+    return tmp
+
+
+def _query_sqlite_copy(db_path, query):
+    tmp = _copy_sqlite(db_path)
+    try:
+        con = sqlite3.connect(f"file:{tmp}?mode=ro", uri=True)
+        try:
+            return con.execute(query).fetchall()
+        finally:
+            con.close()
+    finally:
+        for p in (tmp, tmp + "-wal", tmp + "-shm"):
+            if os.path.exists(p):
+                os.unlink(p)
+
+
+def _profile_sort_key(name):
+    if name == "Default":
+        return (0, 0, "")
+    m = re.fullmatch(r"Profile (\d+)", name or "")
+    if m:
+        return (1, int(m.group(1)), "")
+    return (2, 0, name or "")
+
+
+# ----- Firefox：cookies.sqlite 里是明文 -----
+
+def firefox_profile_dbs():
+    """返回 (profile 库列表, 试过的位置列表)。后者用于找不到时报错对照。"""
+    bases = [
+        os.path.expanduser("~/Library/Application Support/Firefox/Profiles"),
+        os.path.expanduser("~/.mozilla/firefox/Profiles"),
+        os.path.expanduser("~/.mozilla/firefox"),
+    ]
+    out, seen, tried = [], set(), []
+    for base in bases:
+        if not os.path.isdir(base):
+            tried.append(f"目录（不存在）{base}")
+            continue
+        for name in sorted(os.listdir(base)):
+            db = os.path.join(base, name, "cookies.sqlite")
+            if os.path.isfile(db):
+                tried.append(f"cookie 库 {db}")
+                if db not in seen:
+                    seen.add(db)
+                    out.append((name, db))
+    return out, tried
+
+
+def read_firefox_profile(db_path, domain):
+    rows = _query_sqlite_copy(
+        db_path, "SELECT host, name, value FROM moz_cookies")
+    cookies = {}
+    for host, name, value in rows:
+        if _host_matches(host, domain):
+            cookies[name] = value
+    return cookies
+
+
+# ----- Chromium 系：encrypted_value 是 v10 AES-128-CBC，密钥在 macOS 钥匙串 -----
+
+def chromium_profile_dbs(name):
+    """按配置表的候选目录逐个探测，返回 (profile 库列表, 试过的位置列表)。"""
+    spec = CHROMIUM_BROWSERS[name]
+    bases = [os.path.expanduser("~/Library/Application Support/" + d)
+             for d in spec["mac_dirs"]]
+    bases += [os.path.expanduser("~/.config/" + d) for d in spec["linux_dirs"]]
+    out, tried = [], []
+    any_mode = CHROMIUM_BROWSERS[name].get("profile_mode") == "any"
+    for base in bases:
+        if not os.path.isdir(base):
+            tried.append(f"目录（不存在）{base}")
+            continue
+        if any_mode:
+            # 如 Ego Lite：枚举全部子目录，含 Cookies 文件的都算一个 profile
+            profiles = sorted(
+                e for e in os.listdir(base)
+                if os.path.isdir(os.path.join(base, e)))
+        else:
+            profiles = sorted(
+                (e for e in os.listdir(base)
+                 if e == "Default" or e.startswith("Profile ")),
+                key=_profile_sort_key)
+        # Ego 的 Cookies 在 profile 根下优先；标准 Chromium 系是 Network/ 优先
+        rels = (("Cookies", os.path.join("Network", "Cookies")) if any_mode
+                else (os.path.join("Network", "Cookies"), "Cookies"))
+        for prof in profiles:
+            for rel in rels:
+                db = os.path.join(base, prof, rel)
+                if os.path.isfile(db):
+                    tried.append(f"cookie 库 {db}")
+                    out.append((prof, db))
+                    break
+    return out, tried
+
+
+def chromium_keychain_password(services, accounts=()):
+    """按候选服务名逐个试，返回第一个取到的钥匙串密码。
+    先只按 service 试一轮，再按 service+account 组合试一轮（如 Ego 的
+    service「ego safe storage」+ account「ego」）。"""
+    if sys.platform != "darwin":
+        raise LdoError(
+            "Chromium 系 cookie 解密依赖 macOS 钥匙串（security 命令取 "
+            f"「{services[0]}」等 Safe Storage 密码），当前平台是 {sys.platform}，"
+            "读不了。这个功能是给用户在自己 Mac 上跑用的；"
+            "在服务器上请改用 --cookie-file 传 cookie 文件。")
+    attempts = [(s, None) for s in services]
+    attempts += [(s, a) for s in services for a in accounts]
+    for service, account in attempts:
+        cmd = ["security", "find-generic-password", "-w", "-s", service]
+        if account:
+            cmd += ["-a", account]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise LdoError(f"调用 security 读取钥匙串失败：{e}")
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    raise LdoError(
+        "钥匙串里逐个试过这些 Safe Storage 服务名都没取到密码："
+        + "、".join(services)
+        + "。首次读取时 macOS 会弹窗询问是否允许终端访问钥匙串，请点「允许」；"
+          "若仍失败，确认该浏览器装在本机且登录过 linux.do。若你机器上的服务名"
+          "不在上面这份候选里，把实际名字回报给开发者补进配置表。")
+
+
+def chromium_derive_key(password):
+    return hashlib.pbkdf2_hmac(
+        "sha1", password.encode("utf-8"), b"saltysalt", 1003, dklen=16)
+
+
+def chromium_decrypt_value(encrypted, key):
+    """解密一个 v10/v11 encrypted_value。key 是派生好的 16 字节密钥。"""
+    if not encrypted:
+        return ""
+    if encrypted[:3] in (b"v10", b"v11"):
+        encrypted = encrypted[3:]
+    if not encrypted:
+        return ""
+    iv = b" " * 16  # Chromium macOS 约定：IV 是 16 个空格字节
+    try:
+        r = subprocess.run(
+            ["openssl", "enc", "-d", "-aes-128-cbc", "-K", key.hex(), "-iv", iv.hex()],
+            input=encrypted, capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise LdoError(f"调用 openssl 解密 cookie 失败：{e}")
+    if r.returncode != 0:
+        raise LdoError("openssl 解密 cookie 失败："
+                       + r.stderr.decode("utf-8", errors="replace")[:200])
+    plain = r.stdout
+    try:
+        return plain.decode("utf-8")
+    except UnicodeDecodeError:
+        # 新版 Chrome 在明文前拼了 32 字节的域名 SHA256 哈希，去掉再解
+        return plain[32:].decode("utf-8", errors="replace")
+
+
+def read_chromium_profile(db_path, domain, key_holder):
+    """key_holder 是 dict（含候选 services），钥匙串密码只在确实有加密值要解时取一次。"""
+    rows = _query_sqlite_copy(
+        db_path, "SELECT host_key, name, value, encrypted_value FROM cookies")
+    cookies = {}
+    for host_key, name, value, encrypted in rows:
+        if not _host_matches(host_key, domain):
+            continue
+        if value:
+            cookies[name] = value
+        elif encrypted:
+            if "key" not in key_holder:
+                key_holder["key"] = chromium_derive_key(
+                    chromium_keychain_password(key_holder["services"],
+                                               key_holder.get("accounts", ())))
+            cookies[name] = chromium_decrypt_value(encrypted, key_holder["key"])
+    return cookies
+
+
+# ----- 扫描 + 选择 -----
+
+def collect_candidates(name, domain):
+    """扫描一个浏览器的全部 profile，返回 (含 _t 的候选列表, 试过的位置列表)。
+    候选每项：{browser, label, profile, cookies}。"""
+    candidates = []
+    if name == "firefox":
+        dbs, tried = firefox_profile_dbs()
+        for prof, db in dbs:
+            try:
+                cookies = read_firefox_profile(db, domain)
+            except (sqlite3.Error, OSError):
+                continue
+            if "_t" in cookies:
+                candidates.append({"browser": name, "label": "Firefox",
+                                   "profile": prof, "cookies": cookies})
+        return candidates, tried
+    spec = CHROMIUM_BROWSERS[name]
+    dbs, tried = chromium_profile_dbs(name)
+    key_holder = {"services": spec["services"],
+                  "accounts": spec.get("accounts", ())}
+    for prof, db in dbs:
+        try:
+            cookies = read_chromium_profile(db, domain, key_holder)
+        except sqlite3.Error:
+            continue
+        if "_t" in cookies:
+            candidates.append({"browser": name, "label": spec["label"],
+                               "profile": prof, "cookies": cookies})
+    return candidates, tried
+
+
+def _cookies_header(cookies):
+    return "; ".join(f"{k}={v}" for k, v in cookies.items())
+
+
+def pick_candidate(args, candidates):
+    """多个 profile 都有 _t 时，逐个 whoami 探测，优先用能通过的。"""
+    if len(candidates) == 1:
+        return candidates[0]
+    for c in candidates:
+        try:
+            data = fetch_json(args.base, "/session/current.json",
+                              _cookies_header(c["cookies"]), args.timeout)
+        except LdoError:
+            continue
+        if data.get("current_user"):
+            print(f"提示：多个 profile 都含 _t，已选用通过 whoami 验证的 "
+                  f"{c['label']} / {c['profile']}。", file=sys.stderr)
+            return c
+    print("提示：多个 profile 都含 _t 但都没通过 whoami 验证，"
+          f"使用第一个（{candidates[0]['label']} / {candidates[0]['profile']}）。",
+          file=sys.stderr)
+    return candidates[0]
+
+
+def save_cookie_file(header):
+    d = os.path.dirname(DEFAULT_COOKIE_FILE)
+    os.makedirs(d, exist_ok=True)
+    try:
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+    with open(DEFAULT_COOKIE_FILE, "w", encoding="utf-8") as f:
+        f.write(header + "\n")
+    os.chmod(DEFAULT_COOKIE_FILE, 0o600)
+    print(f"cookie 已保存到 {DEFAULT_COOKIE_FILE}（权限 600），"
+          "之后不带 --from-browser 也能直接复用。", file=sys.stderr)
+
+
+def extract_from_browser(args):
+    """按 --from-browser 从本机浏览器提取 cookie，返回 (header, source)。
+    只读被指定的那一个浏览器；auto 时按固定顺序取第一个找到 _t 的，绝不合并。"""
+    if args.from_browser == "safari":
+        raise LdoError(
+            "Safari 不支持：它的 cookie 存在二进制 Cookies.binarycookies 里，"
+            "且读取需要给终端开「完全磁盘访问权限」。请改用 Chrome/Firefox 等浏览器，"
+            "或从浏览器导出 cookies.txt 后用 --cookie-file。")
+    domain = urllib.parse.urlparse(args.base).hostname or "linux.do"
+    names = (BROWSER_AUTO_ORDER if args.from_browser == "auto"
+             else [args.from_browser])
+    first_error = None
+    tried_map = {}
+    for name in names:
+        try:
+            candidates, tried = collect_candidates(name, domain)
+        except LdoError as e:
+            if args.from_browser != "auto":
+                raise
+            if first_error is None:
+                first_error = e
+            continue
+        tried_map[name] = tried
+        if not candidates:
+            continue
+        chosen = pick_candidate(args, candidates)
+        header = _cookies_header(chosen["cookies"])
+        print(f"已从本机浏览器读取 cookie：{chosen['label']} / {chosen['profile']}"
+              "（含 _t，未显示 cookie 值）。", file=sys.stderr)
+        if getattr(args, "save_cookie", False):
+            save_cookie_file(header)
+        return header, f"browser:{chosen['label']}/{chosen['profile']}"
+    if first_error is not None and args.from_browser == "auto":
+        raise first_error
+    tried_labels = "、".join(BROWSER_LABELS[n] for n in names)
+    lines = []
+    for n in names:
+        lines.append(f"{BROWSER_LABELS[n]}：")
+        lines += [f"  - {t}" for t in tried_map.get(n, [])]
+    raise LdoError(
+        f"没有在 {tried_labels} 里找到含 _t 的 {domain} cookie（已扫描全部 profile）。\n"
+        "试过的位置：\n" + "\n".join(lines) + "\n"
+        "请确认已在该浏览器登录过 linux.do；若实际目录与上面对不上，"
+        "把真实路径回报给开发者补进配置表。")
 
 
 # ---------- HTTP ----------
@@ -336,15 +724,33 @@ def build_parser():
     p = argparse.ArgumentParser(prog="ldo", description="linux.do 只读 CLI（Discourse JSON API）")
     p.add_argument("--base", default=BASE_DEFAULT, help="站点基地址，默认 https://linux.do")
     p.add_argument("--cookie-file", default=None, help="cookie 文件路径（600 权限）")
+    p.add_argument("--from-browser", default=None,
+                   choices=["ego", "chrome", "edge", "brave", "chromium", "arc",
+                            "firefox", "safari", "auto"],
+                   help="直接从本机浏览器提取 cookie（Mac 上用）：指定一个浏览器，"
+                        "或 auto 按 ego→chrome→edge→brave→chromium→arc→firefox 找；"
+                        "Safari 不支持")
+    p.add_argument("--save-cookie", action="store_true",
+                   help="配合 --from-browser：把提取到的 cookie 存回 "
+                        "~/.config/linux-do/cookie.txt（600 权限）")
     p.add_argument("--timeout", type=int, default=30, help="请求超时秒数，默认 30")
     p.add_argument("--human", action="store_true", help="人类可读输出（默认 JSON）")
     p.add_argument("--raw", action="store_true", help="原样输出 API 返回的 JSON")
-    # 子命令后面也要能跟 --human/--raw，所以再挂一份到每个子命令
+    # 子命令后面也要能跟 --human/--raw/--from-browser/--save-cookie，再挂一份到每个子命令。
+    # 注意：这份必须用 default=SUPPRESS，否则子解析器的默认值会覆盖掉
+    # 用户在子命令前面给出的同名参数（argparse 的经典坑）。
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--human", action="store_true",
+    common.add_argument("--human", action="store_true", default=argparse.SUPPRESS,
                         help="人类可读输出（默认 JSON）")
-    common.add_argument("--raw", action="store_true",
+    common.add_argument("--raw", action="store_true", default=argparse.SUPPRESS,
                         help="原样输出 API 返回的 JSON")
+    common.add_argument("--from-browser", default=argparse.SUPPRESS,
+                        choices=["ego", "chrome", "edge", "brave", "chromium", "arc",
+                                 "firefox", "safari", "auto"],
+                        help="直接从本机浏览器提取 cookie（同全局选项）")
+    common.add_argument("--save-cookie", action="store_true",
+                        default=argparse.SUPPRESS,
+                        help="配合 --from-browser：把 cookie 存回默认 cookie 文件")
     sub = p.add_subparsers(dest="command", required=True)
 
     s = sub.add_parser("latest", parents=[common], help="最新话题列表")
@@ -372,8 +778,14 @@ def build_parser():
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
+    if args.save_cookie and not args.from_browser:
+        print("错误：--save-cookie 需要配合 --from-browser 使用。", file=sys.stderr)
+        return 2
     try:
         cookie, source = load_cookie(args)
+    except LdoError as e:
+        print(f"错误：{e}", file=sys.stderr)
+        return e.code
     except OSError as e:
         print(f"读取 cookie 文件失败：{e}", file=sys.stderr)
         return 1
@@ -401,7 +813,8 @@ def main(argv=None):
     except LdoError as e:
         print(f"错误：{e}", file=sys.stderr)
         return e.code
-    result["auth"] = "cookie" if cookie else "anonymous"
+    result["auth"] = (source if source.startswith("browser:")
+                      else "cookie" if cookie else "anonymous")
     if args.human:
         print_human(result)
     else:

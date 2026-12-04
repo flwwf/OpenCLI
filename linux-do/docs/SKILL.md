@@ -28,6 +28,18 @@
 
 - Never ask the user for their linux.do password. Login on linux.do needs a web page and a captcha, so the cookie always comes from the user's own browser export.
 
+## Read the cookie straight from the user's browser on their Mac
+
+- When the CLI runs on the user's own Mac, skip the manual export: `python3 ~/workspace/opencli/linux-do/ldo.py --from-browser <browser> <command>` extracts the linux.do cookies from that browser's local profile store. Supported names: `ego`, `chrome`, `edge`, `brave`, `chromium`, `arc`, `firefox`, plus `auto`. Safari is deliberately unsupported (binary cookie store plus a Full Disk Access requirement); say so instead of trying.
+
+- The user's main browser is Ego Lite, so prefer `--from-browser ego`; `auto` tries ego first, then chrome, edge, brave, chromium, arc, firefox. Ego's data lives at `~/Library/Application Support/Citro Labs/ego lite/` with one `<profileId>/` directory per profile, and its Keychain item is the lowercase service `ego safe storage` (account `ego`).
+
+- Only the one named browser is ever read; cookies are never merged across browsers. Within that browser every profile is scanned and the one actually holding a `_t` cookie wins; if several profiles hold `_t`, the CLI probes each with whoami and prefers the one that passes. It reports the chosen browser and profile on stderr and never prints cookie values.
+
+- Add `--save-cookie` to persist an extracted cookie to `~/.config/linux-do/cookie.txt` at permission 600, so later runs (including on a server, if the file is copied over) can reuse it without the browser.
+
+- Chromium-family cookies are encrypted; on first use macOS shows a Keychain access prompt for the browser's Safe Storage password and the user must click Allow. This only works on macOS — on Linux or a server the CLI fails with an explicit message, so use `--cookie-file` there instead. The Mac keychain flow has not been verified on the user's machine yet; treat the first `--from-browser ego whoami` run there as the real test.
+
 - Treat exit code 3 as a Cloudflare challenge, not as an outage. A plain script client has no browser TLS fingerprint, so anonymous reads from a server IP can be challenged even for public pages.
 
 - Remember that the `cf_clearance` cookie is bound to the export IP and user agent. A cookie exported on the user's computer may fail on a server with a different IP, and the fix is a fresh export from a browser on that network, not a retry loop.

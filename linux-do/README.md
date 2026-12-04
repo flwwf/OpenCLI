@@ -28,6 +28,36 @@ python3 ~/workspace/opencli/linux-do/ldo.py whoami          # 验证 cookie 对�
 - cookie 需要的关键项：`_t`（登录令牌）、`_forum_session`、`cf_clearance`。
   注意 `cf_clearance` 与出口 IP 和 UA 绑定，从本地浏览器导出后拿到另一台服务器上可能直接失效。
 
+## 在自己 Mac 上跑：直接读浏览器 cookie（--from-browser）
+
+懒得手动导出 cookie 时，在 Mac 本机用 `--from-browser` 让 CLI 直接从浏览器里提取：
+
+```bash
+python3 ldo.py --from-browser ego latest            # Ego Lite（多开主力，优先用这个）
+python3 ldo.py --from-browser chrome whoami         # 先验证读到的登录态是谁
+python3 ldo.py --from-browser auto search 羊毛       # 按 ego→chrome→edge→brave→chromium→arc→firefox 自动找
+python3 ldo.py --from-browser firefox --save-cookie latest
+                                                    # 提取后顺手存回 ~/.config/linux-do/cookie.txt（600）
+                                                    # 之后不带 --from-browser 也能直接复用
+```
+
+- 支持：`ego` / `chrome` / `edge` / `brave` / `chromium` / `arc` / `firefox` / `auto`。
+  **Safari 不支持**（二进制 cookie 格式 + 需要给终端开完全磁盘访问权限），用它登录的话请改走上面的导出文件方式。
+- **只读你指定的那一个浏览器，绝不跨浏览器合并 cookie。** 同一浏览器内会扫描全部
+  profile（Chrome 系的 `Default`、`Profile *`；Firefox 的各 profile；Ego 的各
+  `<profileId>` 目录），选真正含 `_t` 的那个，而不是盲目读 Default；多个 profile
+  都有 `_t` 时逐个做 whoami 探测，优先用能通过的。实际用了哪个浏览器 + 哪个
+  profile 会打在 stderr 上（cookie 值从不打印）。
+- Chromium 系的 cookie 是加密的，解密要读 macOS 钥匙串里的 Safe Storage 密码：
+  **首次读取时系统会弹窗问是否允许终端访问钥匙串，点「允许」即可**（选「总是允许」
+  以后就不再问）。这一步只能在 Mac 上做；在 Linux/服务器上会直接报明确错误。
+- Ego Lite 的数据目录是 `~/Library/Application Support/Citro Labs/ego lite/`
+  （在厂商目录 Citro Labs 下，不在按 ego 名字找得到的地方），每个 `<profileId>/`
+  子目录是一个 profile，`Cookies` 文件就在 profile 根下（也探测 `Network/Cookies`）；
+  钥匙串服务名是小写的 `ego safe storage`（account `ego`）。这些已写死为主路径，
+  另有大小写变体兜底；万一都对不上，报错会列出试过的全部路径和服务名，
+  对照你机器上的实际目录回报即可补进配置表。
+
 ## 实测记录（2026-12-04，本机 Muse VM）
 
 - 匿名请求真实站 `https://linux.do/latest.json`、`/t/-/3272121.json`、`/search.json`、`/site.json`：
@@ -39,6 +69,13 @@ python3 ~/workspace/opencli/linux-do/ldo.py whoami          # 验证 cookie 对�
   Netscape 格式 cookie 文件解析（正确组装出 Cookie 头）均无问题。
 - 带有效 cookie 的真实站实测**尚未做**（手头没有可用的 linux.do 登录 cookie，也不向用户索要密码）。
   等用户提供从自己浏览器导出的 cookie 文件后，先跑 `whoami` 验证，再跑其余命令补测。
+- `--from-browser` 已在 Linux 上离线全量测试（2026-12-04）：假 Discourse 服务器 +
+  假 Firefox profile（无 `_t` 的 profile 被跳过、多 `_t` 时 whoami 探测选对、
+  `--save-cookie` 落盘 600 且之后可脱离浏览器复用）、假 Chromium/Ego profile
+  （profile 扫描与选择）、Chromium v10 解密与造密文做往返（含新版 Chrome 的
+  32 字节域名哈希前缀处理）全部通过。**Mac 上的真实钥匙串环节没法在开发环境测，
+  待用户在自己 Mac 上验证**：预期 `python3 ldo.py --from-browser ego whoami`
+  首次会弹钥匙串授权，允许后应能读出登录用户名。
 
 ## 与既有工作的关系
 
